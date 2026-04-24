@@ -291,32 +291,45 @@ call_agent() {
   local max_retries=2
   local result=""
 
+  local json_out
+  json_out="$(mktemp -t swarm-cli-json.XXXXXX)"
+
   while [[ $attempt -le $max_retries ]]; do
     log_verbose "CLI call attempt $((attempt + 1)) via $CLI_TOOL"
 
     local exit_code=0
+    : >"$json_out"
     case "$CLI_TOOL" in
       claude)
         # Claude Code CLI flags:
-        #   -p                              print mode (non-interactive, stdout output, exit)
-        #   --system-prompt                 replace the default system prompt
-        #   --model                         model selection
-        #   --dangerously-skip-permissions  skip all permission prompts (required in -p mode)
-        #   --max-turns                     cap internal tool-use rounds to prevent runaway loops
-        result="$(echo "$user_prompt" | claude -p \
+        #   -p                                   print mode (non-interactive, required for --output-format)
+        #   --output-format stream-json          emit JSONL events; parse last result for final text
+        #   --verbose                            required alongside stream-json in print mode
+        #   --system-prompt                      replace the default system prompt
+        #   --model                              model selection
+        #   --dangerously-skip-permissions       skip permission prompts
+        #   --max-turns                          cap internal tool-use rounds
+        echo "$user_prompt" | claude -p \
+          --output-format stream-json \
+          --verbose \
           --system-prompt "$system_prompt" \
           --model "$MODEL" \
           --dangerously-skip-permissions \
           --max-turns "$MAX_AGENT_TURNS" \
-          2>>"$LOG_FILE")" || exit_code=$?
+          >"$json_out" 2>>"$LOG_FILE" || exit_code=$?
+        # Extract final text: the last "type":"result" event carries the completed response.
+        result="$(grep -E '"type":[ ]*"result"' "$json_out" | tail -1 | jq -r '.result // empty' 2>>"$LOG_FILE")"
         ;;
       opencode)
-        # OpenCode CLI: best-effort flags based on available documentation.
+        # OpenCode CLI: `run --format json` emits JSONL events.
         # Adaptation point: adjust flags if opencode CLI changes.
-        result="$(echo "$user_prompt" | opencode -p \
+        echo "$user_prompt" | opencode run \
+          --format json \
           --system-prompt "$system_prompt" \
           --model "$MODEL" \
-          2>>"$LOG_FILE")" || exit_code=$?
+          >"$json_out" 2>>"$LOG_FILE" || exit_code=$?
+        # Extract final text: mirrors process_opencode_output.sh — last text event's .part.text.
+        result="$(grep -E '"type":[ ]*"text"' "$json_out" | tail -1 | jq -r '.part.text // empty' 2>>"$LOG_FILE")"
         ;;
     esac
 
@@ -336,6 +349,8 @@ call_agent() {
       sleep 5
     fi
   done
+
+  rm -f "$json_out"
 
   if [[ -z "$result" ]]; then
     log "WARNING: Agent returned empty output after $((max_retries + 1)) attempts."
